@@ -67,9 +67,15 @@ pip install pytest moto
 python -m pytest tests/ -q
 ```
 
-## 部署前置
+## 部署
 
-1. 建表：`python infra/create_table.py`（凭证走 Role / aws sso）
-2. 绑定 IAM Role，附加 `infra/iam-policy.json`
-3. 部署形态（EC2 / ECS / EKS）与端到端联调步骤见 [docs/DEPLOY-AND-VERIFY.md](docs/DEPLOY-AND-VERIFY.md)
+- **EC2 一键部署（推荐）**：CloudFormation 一栈拉起 VPC/ALB(HTTPS)/EC2/IAM/DynamoDB，
+  支持一键清理与回滚，能自动探测的全自动。见 [docs/EC2-DEPLOY.md](docs/EC2-DEPLOY.md)：
+  ```bash
+  cd deploy && cp deploy.config.example deploy.config   # 填域名+IM凭证
+  vim deploy.config && ./deploy.sh                       # 一键部署
+  ./teardown.sh                                          # 一键清理（数据 Retain）
+  ```
+- **手动部署**：建表 `python infra/create_table.py` + 绑 IAM Role（`infra/iam-policy.json`）
+  + 跑 uvicorn；端到端联调清单见 [docs/DEPLOY-AND-VERIFY.md](docs/DEPLOY-AND-VERIFY.md)
 </content>

@@ -1,0 +1,439 @@
+AWSTemplateFormatVersion: "2010-09-09"
+Description: >
+  Kiro 账号管理平台 — EC2 + ALB(HTTPS) 一栈式部署。
+  飞书(WS 长连接) + 企业微信(公网 HTTPS 回调) 并存。
+  数据表 DeletionPolicy=Retain，删栈不丢数据（teardown 显式 --purge-data 才删）。
+
+# ---------------------------------------------------------------------------
+# 参数：能自动探测的由 deploy.sh 填入；绕不开的由 deploy.config 提供。
+# ---------------------------------------------------------------------------
+Parameters:
+  ProjectName:
+    Type: String
+    Default: kiro-account-bot
+    Description: 资源名前缀
+
+  InstanceType:
+    Type: String
+    Default: t3.small
+    Description: EC2 实例类型（FastAPI + 前端静态托管，t3.small 足够）
+
+  AmiId:
+    Type: AWS::SSM::Parameter::Value<AWS::EC2::Image::Id>
+    Default: /aws/service/ami-amazon-linux-latest/al2023-ami-kernel-default-x86_64
+    Description: Amazon Linux 2023 最新 AMI（由 SSM 公共参数自动解析，无需手填）
+
+  KeyPairName:
+    Type: AWS::EC2::KeyPair::KeyName
+    Description: EC2 SSH key pair 名称（运维登录用）
+
+  AdminCidr:
+    Type: String
+    Description: 允许 SSH(22) 的来源 CIDR（部署者出口 IP，由 deploy.sh 自动探测）
+    AllowedPattern: ^(\d{1,3}\.){3}\d{1,3}/\d{1,2}$
+
+  DomainName:
+    Type: String
+    Description: 对外 HTTPS 域名（企业微信回调/飞书登录入口），如 kiro.example.com
+
+  HostedZoneId:
+    Type: String
+    Default: ""
+    Description: Route53 托管区 ID（域名在 Route53 时填，则证书校验+A记录全自动；留空则需手动加 DNS）
+
+  ArtifactBucket:
+    Type: String
+    Description: 部署产物 S3 桶名（deploy.sh 创建并上传 app.tar.gz / app.env）
+
+  ArtifactAppKey:
+    Type: String
+    Default: artifacts/app.tar.gz
+    Description: 应用代码包在 S3 的 key
+
+  ArtifactEnvKey:
+    Type: String
+    Default: artifacts/app.env
+    Description: 运行配置 .env 在 S3 的 key
+
+Conditions:
+  HasHostedZone: !Not [!Equals [!Ref HostedZoneId, ""]]
+
+Resources:
+  # ----------------------------- 网络 -----------------------------
+  Vpc:
+    Type: AWS::EC2::VPC
+    Properties:
+      CidrBlock: 10.42.0.0/16
+      EnableDnsSupport: true
+      EnableDnsHostnames: true
+      Tags: [{ Key: Name, Value: !Sub "${ProjectName}-vpc" }]
+
+  Igw:
+    Type: AWS::EC2::InternetGateway
+    Properties:
+      Tags: [{ Key: Name, Value: !Sub "${ProjectName}-igw" }]
+
+  IgwAttach:
+    Type: AWS::EC2::VPCGatewayAttachment
+    Properties:
+      VpcId: !Ref Vpc
+      InternetGatewayId: !Ref Igw
+
+  SubnetA:
+    Type: AWS::EC2::Subnet
+    Properties:
+      VpcId: !Ref Vpc
+      CidrBlock: 10.42.1.0/24
+      AvailabilityZone: !Select [0, !GetAZs ""]
+      MapPublicIpOnLaunch: true
+      Tags: [{ Key: Name, Value: !Sub "${ProjectName}-subnet-a" }]
+
+  SubnetB:
+    Type: AWS::EC2::Subnet
+    Properties:
+      VpcId: !Ref Vpc
+      CidrBlock: 10.42.2.0/24
+      AvailabilityZone: !Select [1, !GetAZs ""]
+      MapPublicIpOnLaunch: true
+      Tags: [{ Key: Name, Value: !Sub "${ProjectName}-subnet-b" }]
+
+  RouteTable:
+    Type: AWS::EC2::RouteTable
+    Properties:
+      VpcId: !Ref Vpc
+      Tags: [{ Key: Name, Value: !Sub "${ProjectName}-rt" }]
+
+  DefaultRoute:
+    Type: AWS::EC2::Route
+    DependsOn: IgwAttach
+    Properties:
+      RouteTableId: !Ref RouteTable
+      DestinationCidrBlock: 0.0.0.0/0
+      GatewayId: !Ref Igw
+
+  SubnetARtAssoc:
+    Type: AWS::EC2::SubnetRouteTableAssociation
+    Properties: { SubnetId: !Ref SubnetA, RouteTableId: !Ref RouteTable }
+
+  SubnetBRtAssoc:
+    Type: AWS::EC2::SubnetRouteTableAssociation
+    Properties: { SubnetId: !Ref SubnetB, RouteTableId: !Ref RouteTable }
+
+  # ----------------------------- 安全组 -----------------------------
+  # ALB：443/80 对公网开放（飞书 OAuth 来自用户浏览器、企业微信回调来自腾讯服务器，
+  # 都不是固定 IP，绕不开公网；防护靠应用层 JWT + 回调签名校验）。
+  AlbSg:
+    Type: AWS::EC2::SecurityGroup
+    Properties:
+      GroupDescription: ALB ingress (public 80/443)
+      VpcId: !Ref Vpc
+      SecurityGroupIngress:
+        - { IpProtocol: tcp, FromPort: 443, ToPort: 443, CidrIp: 0.0.0.0/0, Description: HTTPS public }
+        - { IpProtocol: tcp, FromPort: 80, ToPort: 80, CidrIp: 0.0.0.0/0, Description: HTTP redirect }
+      Tags: [{ Key: Name, Value: !Sub "${ProjectName}-alb-sg" }]
+
+  # EC2：8000 仅允许来自 ALB；22 仅允许部署者 IP。
+  AppSg:
+    Type: AWS::EC2::SecurityGroup
+    Properties:
+      GroupDescription: App instance (8000 from ALB, 22 from admin)
+      VpcId: !Ref Vpc
+      SecurityGroupIngress:
+        - { IpProtocol: tcp, FromPort: 22, ToPort: 22, CidrIp: !Ref AdminCidr, Description: SSH admin only }
+      Tags: [{ Key: Name, Value: !Sub "${ProjectName}-app-sg" }]
+
+  AppSgFromAlb:
+    Type: AWS::EC2::SecurityGroupIngress
+    Properties:
+      GroupId: !Ref AppSg
+      IpProtocol: tcp
+      FromPort: 8000
+      ToPort: 8000
+      SourceSecurityGroupId: !Ref AlbSg
+      Description: app port from ALB only
+
+  # ----------------------------- 证书（ACM）-----------------------------
+  Certificate:
+    Type: AWS::CertificateManager::Certificate
+    Properties:
+      DomainName: !Ref DomainName
+      ValidationMethod: DNS
+      DomainValidationOptions:
+        !If
+          - HasHostedZone
+          - [{ DomainName: !Ref DomainName, HostedZoneId: !Ref HostedZoneId }]
+          - !Ref AWS::NoValue
+      Tags: [{ Key: Name, Value: !Sub "${ProjectName}-cert" }]
+
+  # ----------------------------- IAM -----------------------------
+  AppRole:
+    Type: AWS::IAM::Role
+    Properties:
+      RoleName: !Sub "${ProjectName}-app-role"
+      AssumeRolePolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Effect: Allow
+            Principal: { Service: ec2.amazonaws.com }
+            Action: sts:AssumeRole
+      ManagedPolicyArns:
+        - arn:aws:iam::aws:policy/AmazonSSMManagedInstanceCore  # SSM 兜底登录/排错
+      Policies:
+        # 业务权限（与 infra/iam-policy.json 等价）
+        - PolicyName: kiro-business
+          PolicyDocument:
+            Version: "2012-10-17"
+            Statement:
+              - Sid: IdentityStore
+                Effect: Allow
+                Action:
+                  - identitystore:CreateUser
+                  - identitystore:DescribeUser
+                  - identitystore:GetUserId
+                  - identitystore:ListUsers
+                  - identitystore:DeleteUser
+                  - identitystore:CreateGroupMembership
+                  - identitystore:GetGroupId
+                  - identitystore:ListGroups
+                  - identitystore:ListGroupMembershipsForMember
+                Resource: "*"
+              - Sid: SsoAdminReadInstance
+                Effect: Allow
+                Action: [sso:ListInstances]
+                Resource: "*"
+              - Sid: KiroSubscription
+                Effect: Allow
+                Action:
+                  - q:CreateAssignment
+                  - q:UpdateAssignment
+                  - q:DeleteAssignment
+                  - user-subscriptions:ListUserSubscriptions
+                Resource: "*"
+              - Sid: KiroUsageAnalytics
+                Effect: Allow
+                Action:
+                  - athena:StartQueryExecution
+                  - athena:GetQueryExecution
+                  - athena:GetQueryResults
+                  - athena:StopQueryExecution
+                  - glue:GetTable
+                  - glue:GetTables
+                  - glue:GetDatabase
+                  - glue:GetPartitions
+                Resource: "*"
+              - Sid: KiroUsageAnalyticsS3
+                Effect: Allow
+                Action: [s3:GetObject, s3:ListBucket, s3:GetBucketLocation, s3:PutObject]
+                Resource:
+                  - arn:aws:s3:::kiro-user-activity-*
+                  - arn:aws:s3:::kiro-user-activity-*/*
+                  - arn:aws:s3:::kiro-user-report-dashboard-athena-results-*
+                  - arn:aws:s3:::kiro-user-report-dashboard-athena-results-*/*
+        # DynamoDB：限定到本栈建的两张表
+        - PolicyName: kiro-dynamodb
+          PolicyDocument:
+            Version: "2012-10-17"
+            Statement:
+              - Effect: Allow
+                Action:
+                  - dynamodb:GetItem
+                  - dynamodb:PutItem
+                  - dynamodb:UpdateItem
+                  - dynamodb:DeleteItem
+                  - dynamodb:Query
+                  - dynamodb:Scan
+                  - dynamodb:BatchGetItem
+                  - dynamodb:BatchWriteItem
+                Resource:
+                  - !GetAtt MappingTable.Arn
+                  - !Sub "${MappingTable.Arn}/index/*"
+                  - !GetAtt RequestsTable.Arn
+                  - !Sub "${RequestsTable.Arn}/index/*"
+        # 部署产物 S3：UserData 拉取代码包/配置
+        - PolicyName: kiro-artifact-read
+          PolicyDocument:
+            Version: "2012-10-17"
+            Statement:
+              - Effect: Allow
+                Action: [s3:GetObject]
+                Resource: !Sub "arn:aws:s3:::${ArtifactBucket}/*"
+              - Effect: Allow
+                Action: [s3:ListBucket]
+                Resource: !Sub "arn:aws:s3:::${ArtifactBucket}"
+
+  InstanceProfile:
+    Type: AWS::IAM::InstanceProfile
+    Properties:
+      Roles: [!Ref AppRole]
+
+  # ----------------------------- DynamoDB（Retain 保数据）-----------------------------
+  MappingTable:
+    Type: AWS::DynamoDB::Table
+    DeletionPolicy: Retain
+    UpdateReplacePolicy: Retain
+    Properties:
+      TableName: kiro-account-mapping
+      BillingMode: PAY_PER_REQUEST
+      AttributeDefinitions:
+        - { AttributeName: kiro_user_id, AttributeType: S }
+        - { AttributeName: feishu_open_id, AttributeType: S }
+        - { AttributeName: platform_user_id, AttributeType: S }
+      KeySchema:
+        - { AttributeName: kiro_user_id, KeyType: HASH }
+      GlobalSecondaryIndexes:
+        - IndexName: feishu_open_id-index
+          KeySchema: [{ AttributeName: feishu_open_id, KeyType: HASH }]
+          Projection: { ProjectionType: ALL }
+        - IndexName: platform_user_id-index
+          KeySchema: [{ AttributeName: platform_user_id, KeyType: HASH }]
+          Projection: { ProjectionType: ALL }
+
+  RequestsTable:
+    Type: AWS::DynamoDB::Table
+    DeletionPolicy: Retain
+    UpdateReplacePolicy: Retain
+    Properties:
+      TableName: kiro-account-mapping-requests
+      BillingMode: PAY_PER_REQUEST
+      AttributeDefinitions:
+        - { AttributeName: request_id, AttributeType: S }
+        - { AttributeName: user_open_id, AttributeType: S }
+      KeySchema:
+        - { AttributeName: request_id, KeyType: HASH }
+      GlobalSecondaryIndexes:
+        - IndexName: user_open_id-index
+          KeySchema: [{ AttributeName: user_open_id, KeyType: HASH }]
+          Projection: { ProjectionType: ALL }
+
+  # ----------------------------- ALB -----------------------------
+  Alb:
+    Type: AWS::ElasticLoadBalancingV2::LoadBalancer
+    Properties:
+      Name: !Sub "${ProjectName}-alb"
+      Type: application
+      Scheme: internet-facing
+      Subnets: [!Ref SubnetA, !Ref SubnetB]
+      SecurityGroups: [!Ref AlbSg]
+
+  TargetGroup:
+    Type: AWS::ElasticLoadBalancingV2::TargetGroup
+    Properties:
+      Name: !Sub "${ProjectName}-tg"
+      VpcId: !Ref Vpc
+      Port: 8000
+      Protocol: HTTP
+      TargetType: instance
+      HealthCheckPath: /api/health
+      HealthCheckIntervalSeconds: 30
+      HealthyThresholdCount: 2
+      UnhealthyThresholdCount: 5
+      Matcher: { HttpCode: "200" }
+      Targets:
+        - Id: !Ref AppInstance
+          Port: 8000
+
+  HttpsListener:
+    Type: AWS::ElasticLoadBalancingV2::Listener
+    Properties:
+      LoadBalancerArn: !Ref Alb
+      Port: 443
+      Protocol: HTTPS
+      Certificates: [{ CertificateArn: !Ref Certificate }]
+      DefaultActions:
+        - Type: forward
+          TargetGroupArn: !Ref TargetGroup
+
+  HttpRedirectListener:
+    Type: AWS::ElasticLoadBalancingV2::Listener
+    Properties:
+      LoadBalancerArn: !Ref Alb
+      Port: 80
+      Protocol: HTTP
+      DefaultActions:
+        - Type: redirect
+          RedirectConfig: { Protocol: HTTPS, Port: "443", StatusCode: HTTP_301 }
+
+  # ----------------------------- EC2 实例 -----------------------------
+  AppInstance:
+    Type: AWS::EC2::Instance
+    Properties:
+      InstanceType: !Ref InstanceType
+      ImageId: !Ref AmiId
+      KeyName: !Ref KeyPairName
+      IamInstanceProfile: !Ref InstanceProfile
+      SubnetId: !Ref SubnetA
+      SecurityGroupIds: [!Ref AppSg]
+      Tags: [{ Key: Name, Value: !Sub "${ProjectName}-app" }]
+      UserData:
+        Fn::Base64: !Sub |
+          #!/bin/bash
+          set -xe
+          dnf install -y python3.11 python3.11-pip tar gzip awscli
+          id -u kiro &>/dev/null || useradd -m -s /bin/bash kiro
+          install -d -o kiro -g kiro /opt/kiro
+
+          # 拉应用包 + 运行配置（由 deploy.sh 上传到 artifact 桶）
+          aws s3 cp s3://${ArtifactBucket}/${ArtifactAppKey} /tmp/app.tar.gz
+          aws s3 cp s3://${ArtifactBucket}/${ArtifactEnvKey} /opt/kiro/app.env
+          tar -xzf /tmp/app.tar.gz -C /opt/kiro
+          chown -R kiro:kiro /opt/kiro
+
+          # 依赖装到独立 venv
+          python3.11 -m venv /opt/kiro/venv
+          /opt/kiro/venv/bin/pip install --upgrade pip
+          /opt/kiro/venv/bin/pip install -r /opt/kiro/backend/requirements.txt
+
+          # 建表（幂等；表已存在则脚本内部跳过）
+          cd /opt/kiro && /opt/kiro/venv/bin/python infra/create_table.py || true
+
+          # systemd 服务：飞书 WS 长连接需常驻，故用 systemd 守护 + 自启
+          cat >/etc/systemd/system/kiro.service <<'UNIT'
+          [Unit]
+          Description=Kiro Account Bot
+          After=network-online.target
+          Wants=network-online.target
+          [Service]
+          User=kiro
+          WorkingDirectory=/opt/kiro/backend
+          EnvironmentFile=/opt/kiro/app.env
+          ExecStart=/opt/kiro/venv/bin/uvicorn app.main:app --host 0.0.0.0 --port 8000
+          Restart=always
+          RestartSec=5
+          [Install]
+          WantedBy=multi-user.target
+          UNIT
+
+          systemctl daemon-reload
+          systemctl enable --now kiro.service
+
+  # ----------------------------- Route53（可选自动 A 记录）-----------------------------
+  DnsRecord:
+    Type: AWS::Route53::RecordSet
+    Condition: HasHostedZone
+    Properties:
+      HostedZoneId: !Ref HostedZoneId
+      Name: !Ref DomainName
+      Type: A
+      AliasTarget:
+        DNSName: !GetAtt Alb.DNSName
+        HostedZoneId: !GetAtt Alb.CanonicalHostedZoneID
+
+Outputs:
+  AppUrl:
+    Description: 平台访问地址
+    Value: !Sub "https://${DomainName}/"
+  WecomCallbackUrl:
+    Description: 企业微信「接收消息」回调 URL（填到企业微信后台）
+    Value: !Sub "https://${DomainName}/api/wecom/callback"
+  FeishuRedirectUri:
+    Description: 飞书 OAuth 重定向 URL（填到飞书后台）
+    Value: !Sub "https://${DomainName}/api/auth/feishu/callback"
+  WecomRedirectUri:
+    Description: 企业微信 OAuth 回调 URL
+    Value: !Sub "https://${DomainName}/api/auth/wecom/callback"
+  AlbDnsName:
+    Description: ALB 域名（域名不在 Route53 时，手动把 DomainName CNAME 到此）
+    Value: !GetAtt Alb.DNSName
+  InstanceId:
+    Description: EC2 实例 ID（SSM/SSH 排错用）
+    Value: !Ref AppInstance

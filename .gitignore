@@ -5,3 +5,12 @@ __pycache__/
 .env
 _archive_v1/
 docs/design/
+
+# 部署：含密钥/私钥，禁止入库
+deploy/deploy.config
+*.pem
+# 前端构建产物（部署时本地生成）
+backend/static/
+# 前端依赖
+frontend/node_modules/
+frontend/dist/

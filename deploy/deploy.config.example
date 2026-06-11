@@ -1,0 +1,66 @@
+# Kiro 账号管理平台 — EC2 部署配置
+#
+# 复制为 deploy.config 后填写。原则：能自动探测的留空，deploy.sh 会自动填；
+# 只有【绕不开、AWS 无法凭空获取】的才必须人工填（域名、IM 应用凭证）。
+#
+#   cp deploy.config.example deploy.config && vim deploy.config && ./deploy.sh
+#
+# ⚠️ deploy.config 含密钥，已被 .gitignore 忽略，切勿提交。
+
+# ======================= 必填（绕不开）=======================
+
+# 对外 HTTPS 域名。企业微信回调/飞书登录都经它。必须你拥有并能解析。
+DOMAIN_NAME="kiro.example.com"
+
+# 域名所在 Route53 托管区 ID（形如 Z0123456ABCDEFG）。
+# - 填了：ACM 证书 DNS 校验 + A 记录【全自动】，部署一步到位。
+# - 留空：脚本会输出需手动添加的 DNS 校验记录与 ALB CNAME，按提示操作。
+HOSTED_ZONE_ID=""
+
+# ---- 飞书自建应用（必填）----
+FEISHU_APP_ID="cli_xxxxxxxxxxxx"
+FEISHU_APP_SECRET="xxxxxxxxxxxxxxxxxxxxxxxx"
+# 管理员飞书 open_id（逗号分隔）。首次可先填自己，登录后从 /api/auth/me 取真实值再回填重部署。
+ADMIN_OPEN_IDS="ou_xxxxxxxx"
+
+# ---- 企业微信自建应用（启用企业微信渠道则必填；不启用全留空）----
+WECOM_CORP_ID=""
+WECOM_AGENT_ID=""
+WECOM_SECRET=""
+WECOM_TOKEN=""               # 企业微信「接收消息」配置页生成
+WECOM_ENCODING_AES_KEY=""    # 同上，43 位
+WECOM_ADMIN_USERIDS=""       # 企业微信管理员 userid，逗号分隔
+
+# ======================= 选填（留空=自动探测/默认）=======================
+
+# AWS region。留空取当前 aws cli 配置（aws configure get region）。
+AWS_REGION=""
+
+# IAM Identity Center 标识。留空则由后端运行时用 sso:ListInstances 自动解析。
+# 若账号里有多个 SSO 实例或想显式锁定，可在此填。
+IDENTITY_STORE_ID=""
+SSO_INSTANCE_ARN=""
+
+# Kiro 登录地址（IDC start URL，发给用户）。留空则结果卡片不带登录链接。
+KIRO_SIGN_IN_URL=""
+
+# 默认分组 / 账号配额
+KIRO_GROUP_NAME="Q"
+DEFAULT_ACCOUNT_QUOTA="2"
+
+# EC2 SSH key pair 名称。留空则 deploy.sh 自动创建一个并把私钥存到 ./<name>.pem。
+KEY_PAIR_NAME=""
+
+# EC2 实例类型
+INSTANCE_TYPE="t3.small"
+
+# CloudFormation 栈名 / 资源前缀
+STACK_NAME="kiro-account-bot"
+
+# 部署产物 S3 桶名。留空则自动生成 kiro-artifacts-<account>-<region>。
+ARTIFACT_BUCKET=""
+
+# Kiro 用量分析（可选，对接 Analytics Dashboard；留空则用量功能关闭）
+ATHENA_DATABASE=""
+ATHENA_OUTPUT_BUCKET=""
+GLUE_TABLE_NAME=""
