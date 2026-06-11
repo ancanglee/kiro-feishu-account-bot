@@ -1,7 +1,7 @@
 """JWT 认证与依赖。
 
-飞书 OAuth 回调后签发 JWT（载 open_id/name），前端持 Bearer 调 API。
-管理员判定按 settings.admin_id_set()。
+平台 OAuth 回调后签发 JWT（载 user_id/name/channel），前端持 Bearer 调 API。
+管理员判定按来源平台的 Provider.admin_ids()（飞书 admin_open_ids / 企业微信 admin_userids）。
 """
 from __future__ import annotations
 
@@ -11,6 +11,7 @@ import jwt
 from fastapi import Depends, HTTPException, status
 from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
 
+from app.channels.base import CHANNEL_FEISHU
 from app.config import settings
 
 _ALGO = "HS256"
@@ -19,9 +20,9 @@ _TTL = 7 * 24 * 3600  # 7 天
 _bearer = HTTPBearer(auto_error=False)
 
 
-def issue_token(open_id: str, name: str) -> str:
-    payload = {"sub": open_id, "name": name, "iat": int(time.time()),
-               "exp": int(time.time()) + _TTL}
+def issue_token(user_id: str, name: str, channel: str = CHANNEL_FEISHU) -> str:
+    payload = {"sub": user_id, "name": name, "ch": channel,
+               "iat": int(time.time()), "exp": int(time.time()) + _TTL}
     return jwt.encode(payload, settings.jwt_secret, algorithm=_ALGO)
 
 
@@ -33,17 +34,21 @@ def _decode(token: str) -> dict:
 
 
 class CurrentUser:
-    def __init__(self, open_id: str, name: str):
-        self.open_id = open_id
+    def __init__(self, user_id: str, name: str, channel: str = CHANNEL_FEISHU):
+        self.user_id = user_id
+        self.open_id = user_id  # 历史别名：现有代码大量按 .open_id 读取，保留以零改动
         self.name = name
-        self.is_admin = open_id in settings.admin_id_set()
+        self.channel = channel
+        from app.channels import get_provider
+        self.is_admin = user_id in get_provider(channel).admin_ids()
 
 
 def current_user(cred: HTTPAuthorizationCredentials | None = Depends(_bearer)) -> CurrentUser:
     if cred is None:
         raise HTTPException(status.HTTP_401_UNAUTHORIZED, "缺少认证")
     data = _decode(cred.credentials)
-    return CurrentUser(open_id=data["sub"], name=data.get("name", ""))
+    return CurrentUser(user_id=data["sub"], name=data.get("name", ""),
+                       channel=data.get("ch", CHANNEL_FEISHU))
 
 
 def require_admin(user: CurrentUser = Depends(current_user)) -> CurrentUser:

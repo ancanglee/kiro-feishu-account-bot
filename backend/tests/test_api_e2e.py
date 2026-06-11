@@ -47,8 +47,9 @@ def client(monkeypatch):
             KeySchema=[{"AttributeName": "request_id", "KeyType": "HASH"}])
         from fastapi.testclient import TestClient
         from app.main import app
-        # 推审批卡片 mock 掉（不连飞书）
-        with patch("app.routers.request_router.feishu.send_card", return_value="m_1"):
+        # 推审批卡片 mock 掉（不连飞书）。Provider 内部 from app import feishu 调用，
+        # 故 patch app.feishu.send_card 即覆盖发卡 + 通知申请人两条路径。
+        with patch("app.feishu.send_card", return_value="m_1"):
             yield TestClient(app)
 
 
@@ -97,8 +98,8 @@ def test_full_apply_approve_flow(client):
     fake = MagicMock(success=True, user_id="test-uid-aaaa",
                      steps_succeeded=["user_created", "subscription_created"])
     with patch("app.approval.provisioner.provision", return_value=fake), \
-         patch("app.approval.feishu.update_card"), \
-         patch("app.approval.feishu.send_card"):
+         patch("app.feishu.update_card"), \
+         patch("app.feishu.send_card"):
         ok = client.post(f"/api/admin/requests/{rid}/approve", headers=_auth(ADMIN, "Admin"))
         assert ok.status_code == 200
         # 等后台线程
@@ -136,7 +137,7 @@ def test_approve_dedup_via_api(client):
     rid = r.json()["request_id"]
     with patch("app.approval.provisioner.provision",
                return_value=MagicMock(success=True, user_id="u1", steps_succeeded=[])), \
-         patch("app.approval.feishu.update_card"), patch("app.approval.feishu.send_card"):
+         patch("app.feishu.update_card"), patch("app.feishu.send_card"):
         first = client.post(f"/api/admin/requests/{rid}/approve", headers=_auth(ADMIN, "A"))
         second = client.post(f"/api/admin/requests/{rid}/approve", headers=_auth(ADMIN, "A"))
     assert first.status_code == 200

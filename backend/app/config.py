@@ -31,6 +31,8 @@ class Settings(BaseSettings):
     # ---- DynamoDB 映射表 ----
     mapping_table_name: str = Field(default="kiro-account-mapping")
     mapping_gsi_name: str = Field(default="feishu_open_id-index")
+    # 多平台归属 GSI（platform_user_id 反查一个人的所有账号，跨飞书/企业微信）
+    mapping_platform_gsi_name: str = Field(default="platform_user_id-index")
 
     # ---- Kiro 用量分析（对接 Analytics Dashboard，Athena 只读）----
     # 留空则用量功能自动关闭（管理页用量列显示 —），不影响其它功能
@@ -47,12 +49,32 @@ class Settings(BaseSettings):
     feishu_redirect_uri: str = Field(default="")
     admin_open_ids: str = Field(default="")  # 逗号分隔
 
+    # ---- 企业微信（WeCom 自建应用）----
+    # 卡片审批回调走公网 HTTPS（与飞书 WS 不同）：企业微信服务器 POST 到回调 URL。
+    wecom_corp_id: str = Field(default="")
+    wecom_agent_id: str = Field(default="")
+    wecom_secret: str = Field(default="")  # 自建应用 Secret（取 access_token 用）
+    wecom_token: str = Field(default="")  # 回调验签 Token
+    wecom_encoding_aes_key: str = Field(default="")  # 回调消息 AES 密钥（43 位）
+    wecom_redirect_uri: str = Field(default="")  # OAuth 回调 URL
+    wecom_admin_userids: str = Field(default="")  # 逗号分隔的企业微信 userid
+
     # ---- Web ----
     jwt_secret: str = Field(default="")
     frontend_url: str = Field(default="http://localhost:5173")
 
     def admin_id_set(self) -> set[str]:
         return {s.strip() for s in self.admin_open_ids.split(",") if s.strip()}
+
+    def wecom_admin_id_set(self) -> set[str]:
+        return {s.strip() for s in self.wecom_admin_userids.split(",") if s.strip()}
+
+    def wecom_enabled(self) -> bool:
+        """是否已配齐企业微信接入所需的最小凭证集。"""
+        return bool(
+            self.wecom_corp_id and self.wecom_agent_id and self.wecom_secret
+            and self.wecom_token and self.wecom_encoding_aes_key
+        )
 
 
 @lru_cache

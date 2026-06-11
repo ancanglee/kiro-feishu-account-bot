@@ -1,7 +1,8 @@
-# 真机部署与飞书联调清单
+# 真机部署与联调清单（飞书 + 企业微信）
 
 > 从零到端到端跑通的操作清单。按顺序执行，每步带验证点。
 >
+> 飞书为默认渠道（阶段 2–4）；企业微信为可选第二渠道（阶段 6，需公网 HTTPS）。
 > 端到端验证覆盖五个落点：IDC 用户 / 加组 / Kiro 订阅 / DynamoDB 映射 / 密码邮件。
 > 下方「踩坑速查」汇总了部署联调中常见的卡点与解法。
 
@@ -31,10 +32,18 @@
 
 ### 1.1 建 DynamoDB 表
 ```bash
-python infra/create_table.py        # 凭证走 aws sso / Role
+python infra/create_table.py        # 凭证走 aws sso / Role；建两张表
 ```
-- [ ] 验证：控制台能看到 `kiro-account-mapping`（含 GSI `feishu_open_id-index`）
-- [ ] 手动建第二张表 `kiro-account-mapping-requests`（PK=request_id）。可仿照 create_table.py 加一段，或控制台建
+- [ ] 验证：`kiro-account-mapping`（含 GSI `feishu_open_id-index` 与 `platform_user_id-index`）
+- [ ] 验证：`kiro-account-mapping-requests`（PK=request_id，GSI `user_open_id-index`）
+
+> **存量升级**：若映射表已存在（旧版本只有 `feishu_open_id-index`），先在控制台/CLI
+> 在线给该表加 `platform_user_id-index` GSI，再跑回填脚本补 platform 维度：
+> ```bash
+> python infra/backfill_platform.py            # 干跑预览
+> python infra/backfill_platform.py --apply     # 实际回填（幂等）
+> ```
+> 顺序务必为：**加 GSI → 回填 → 部署新代码**。
 
 ### 1.2 IAM Role + 权限
 - [ ] 给运行载体绑定 IAM Role（EC2 Instance Profile / ECS Task Role / EKS IRSA）
@@ -145,6 +154,58 @@ uvicorn app.main:app --host 0.0.0.0 --port 8000
 | 开通失败「无法解析凭证」 | 载体没绑 IAM Role，或本地没 `aws sso login` |
 | 邮箱已占用 | 该 email 已被某账号用（IDC 邮箱唯一），换邮箱 |
 | me 里 is_admin=false | `ADMIN_OPEN_IDS` 没填你的 open_id，回填后重启 |
+
+---
+
+## 阶段 6 — 企业微信接入（可选，需公网 HTTPS）
+
+> 企业微信与飞书并存：两个平台都能登录、申请、审批、开通，各自独立管理员。
+> **关键差异**：飞书卡片回调走 WS 长连接（免公网）；**企业微信卡片回调是企业微信
+> 服务器 POST 到你的回调 URL，必须公网 HTTPS 可达，且 ~5s 内响应**。
+
+### 6.1 公网入口（前置阻塞项）
+- [ ] 准备公网 HTTPS 入口指向后端，至少暴露 `POST/GET /api/wecom/callback`
+  - 建议形态：ALB(ACM 证书) / API Gateway HTTP API / 带证书的 Nginx 反代
+- [ ] 记录回调域名，例如 `https://kiro.example.com`
+
+### 6.2 创建企业微信自建应用
+- [ ] [企业微信管理后台](https://work.weixin.qq.com/) → 应用管理 → 自建 → 创建应用
+- [ ] 记录 `企业ID(corpid)` / 应用 `AgentId` / 应用 `Secret`
+- [ ] 「接收消息」→ 设置 API 接收：填回调 URL `https://<域名>/api/wecom/callback`，
+      记录自动生成的 `Token` 与 `EncodingAESKey`
+- [ ] 「网页授权及 JS-SDK」/「可信域名」→ 配置 OAuth 回调域名
+- [ ] 「企业可信 IP」→ 把后端公网出口 IP 加入白名单（否则 access_token 取不到）
+
+### 6.3 配置 .env（追加企业微信项）
+- [ ] `WECOM_CORP_ID` / `WECOM_AGENT_ID` / `WECOM_SECRET`
+- [ ] `WECOM_TOKEN` / `WECOM_ENCODING_AES_KEY`（与 6.2 一致）
+- [ ] `WECOM_REDIRECT_URI`：`https://<域名>/api/auth/wecom/callback`
+- [ ] `WECOM_ADMIN_USERIDS`：企业微信管理员 userid（逗号分隔）
+
+> 五项凭证（corp_id/agent_id/secret/token/aes_key）配齐后 `wecom_enabled()` 即为真，
+> 回调路由与登录入口自动启用；缺任一项则企业微信渠道整体关闭（飞书不受影响）。
+
+### 6.4 验证回调 URL
+- [ ] 在企业微信「接收消息」配置页点「保存」→ 后台发起 GET 验证
+- [ ] 验证：保存成功（后端 `GET /api/wecom/callback` 通过 echostr 校验）
+- [ ] 排错：失败多为 Token/EncodingAESKey 不一致，或公网不可达/未走 HTTPS
+
+### 6.5 端到端联调（企业微信）
+- [ ] 登录页出现「企业微信登录」入口（`/api/auth/channels` 返回 `wecom:true`）
+- [ ] 在企业微信内点登录 → 静默授权 → 进 Dashboard（右上角显示姓名）
+- [ ] 提交申请 → 企业微信管理员收到**模板卡片**（按钮交互型）
+- [ ] 点「✅ 通过」→ 卡片更新为终态 + 申请人收到结果卡片
+- [ ] 验证：IDC 新用户/加组/订阅 + DynamoDB 映射 `platform=wecom`、`platform_user_id=<userid>`
+- [ ] 隔离性：飞书申请只推飞书管理员、企业微信申请只推企业微信管理员
+
+### 6.6 企业微信踩坑速查
+| 现象 | 根因 | 解法 |
+|------|------|------|
+| 保存回调 URL 失败 | Token/AESKey 不符 或 公网不可达 | 核对三项配置；确认 HTTPS 公网可达 |
+| 取 access_token 报 `not allow to access from your ip` | 出口 IP 不在可信 IP | 把后端公网 IP 加入企业可信 IP |
+| 点按钮卡片不更新 | response_code 时效/次数限制 | 已降级：更新失败自动重发一张终态卡（按钮不回退可接受） |
+| 回调超时被重试 | 开通耗时 > 5s | 已用后台线程：回调立即返回，开通异步跑（claim 防重保证只执行一次） |
+| 登录页无企业微信入口 | 五项凭证未配齐 | 补全 `WECOM_*` 后重启 |
 
 ---
 

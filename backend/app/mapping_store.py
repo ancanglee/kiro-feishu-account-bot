@@ -9,10 +9,12 @@
 - GSI = feishu_open_id（反查「一个人的所有账号」）
 
 字段：
-    kiro_user_id   (PK)   IDC UserId
-    feishu_open_id (GSI)  归属飞书用户
-    feishu_name           展示
-    team                  分组
+    kiro_user_id      (PK)   IDC UserId
+    feishu_open_id    (GSI)  归属飞书用户（兼容存量 + 前端；企业微信记录留空）
+    feishu_name              展示名（企业微信记录复用此字段存 display_name）
+    platform                 归属平台：feishu / wecom
+    platform_user_id  (GSI)  该平台用户标识（多平台归属真相源）
+    team                     分组
     kiro_username         展示（退化为非关键字段）
     kiro_email
     tier                  pro / pro+ / power / ""
@@ -46,10 +48,17 @@ def _now() -> int:
 
 @dataclass
 class AccountMapping:
-    """一条「飞书用户 ↔ Kiro 账号」映射。"""
+    """一条「平台用户 ↔ Kiro 账号」映射。
+
+    平台维度（platform + platform_user_id）是归属真相源；feishu_open_id 为兼容
+    存量数据与前端而保留：飞书记录二者同值，企业微信记录 feishu_open_id 留空、
+    展示名仍写入 feishu_name（语义退化为 display_name）。
+    """
     kiro_user_id: str
-    feishu_open_id: str
+    feishu_open_id: str = ""
     feishu_name: str = ""
+    platform: str = "feishu"           # feishu / wecom
+    platform_user_id: str = ""         # 该平台的用户标识（飞书 open_id / 企业微信 userid）
     team: str = ""
     kiro_username: str = ""
     kiro_email: str = ""
@@ -64,9 +73,19 @@ class AccountMapping:
     def __post_init__(self):
         # retention 由 role 推导，保证一致：primary→permanent，secondary→monthly
         self.retention = PERMANENT if self.account_role == PRIMARY else MONTHLY
+        # 兼容存量飞书数据：只有 feishu_open_id 时回填 platform 维度（读旧数据自动正确）
+        if not self.platform_user_id and self.feishu_open_id:
+            self.platform = "feishu"
+            self.platform_user_id = self.feishu_open_id
+        # 飞书记录保持 feishu_open_id 与 platform_user_id 同值（新写入路径）
+        if self.platform == "feishu" and self.platform_user_id and not self.feishu_open_id:
+            self.feishu_open_id = self.platform_user_id
 
     def to_item(self) -> dict:
-        return {k: v for k, v in asdict(self).items() if v is not None}
+        # 过滤空串：DynamoDB GSI 键属性（feishu_open_id / platform_user_id）不接受空串，
+        # 企业微信记录的 feishu_open_id 为空，须省略该属性（稀疏索引，合法）。空串字段
+        # 读回时由 dataclass 默认值补齐，无损。
+        return {k: v for k, v in asdict(self).items() if v not in (None, "")}
 
     @classmethod
     def from_item(cls, item: dict) -> "AccountMapping":
@@ -82,9 +101,11 @@ class AccountMapping:
 class MappingStore:
     """DynamoDB 映射表封装。"""
 
-    def __init__(self, table_name: str | None = None, gsi_name: str | None = None):
+    def __init__(self, table_name: str | None = None, gsi_name: str | None = None,
+                 platform_gsi_name: str | None = None):
         self.table_name = table_name or settings.mapping_table_name
         self.gsi_name = gsi_name or settings.mapping_gsi_name
+        self.platform_gsi_name = platform_gsi_name or settings.mapping_platform_gsi_name
         self._table = get_session().resource(
             "dynamodb", region_name=settings.aws_region
         ).Table(self.table_name)
@@ -129,12 +150,28 @@ class MappingStore:
         return AccountMapping.from_item(item) if item else None
 
     def list_by_feishu(self, feishu_open_id: str) -> list[AccountMapping]:
-        """反查：一个人的所有账号（GSI Query，支持 1:N）。"""
+        """反查飞书用户的所有账号（走 feishu_open_id-index，覆盖新旧数据）。"""
         resp = self._table.query(
             IndexName=self.gsi_name,
             KeyConditionExpression=Key("feishu_open_id").eq(feishu_open_id),
         )
         return [AccountMapping.from_item(i) for i in resp.get("Items", [])]
+
+    def list_by_platform(self, platform: str, platform_user_id: str) -> list[AccountMapping]:
+        """反查某平台某用户的所有账号（支持 1:N）。
+
+        - feishu：走 feishu_open_id-index（兼容尚未回填 platform_user_id 的存量数据）。
+        - wecom 等：走 platform_user_id-index，并按 platform 内存过滤消歧
+          （不同平台 id 命名空间独立，理论不撞，过滤是稳妥兜底）。
+        """
+        if platform == "feishu":
+            return self.list_by_feishu(platform_user_id)
+        resp = self._table.query(
+            IndexName=self.platform_gsi_name,
+            KeyConditionExpression=Key("platform_user_id").eq(platform_user_id),
+        )
+        out = [AccountMapping.from_item(i) for i in resp.get("Items", [])]
+        return [m for m in out if m.platform == platform]
 
     def all_usernames(self) -> set[str]:
         """已被本系统占用的全部 kiro_username（申请校验用，避免撞名）。"""
@@ -168,17 +205,18 @@ class MappingStore:
 
     # ---- 业务派生 ----
 
-    def count_active(self, feishu_open_id: str) -> int:
+    def count_active(self, platform_user_id: str, platform: str = "feishu") -> int:
         """某人当前 active 账号数（配额校验用）。"""
         return sum(
-            1 for m in self.list_by_feishu(feishu_open_id) if m.status == "active"
+            1 for m in self.list_by_platform(platform, platform_user_id)
+            if m.status == "active"
         )
 
-    def has_primary(self, feishu_open_id: str) -> bool:
+    def has_primary(self, platform_user_id: str, platform: str = "feishu") -> bool:
         """该用户是否已有主账号（决定新账号默认主/副）。"""
         return any(
             m.account_role == PRIMARY and m.status == "active"
-            for m in self.list_by_feishu(feishu_open_id)
+            for m in self.list_by_platform(platform, platform_user_id)
         )
 
     def list_secondary(self) -> list[AccountMapping]:

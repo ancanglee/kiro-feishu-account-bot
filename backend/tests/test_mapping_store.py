@@ -24,6 +24,7 @@ from app.config import settings  # noqa: E402
 
 TABLE = "kiro-account-mapping"
 GSI = "feishu_open_id-index"
+PLATFORM_GSI = "platform_user_id-index"
 REGION = settings.aws_region  # 与 MappingStore 内部一致，避免 region 不匹配
 
 
@@ -37,6 +38,7 @@ def store():
             AttributeDefinitions=[
                 {"AttributeName": "kiro_user_id", "AttributeType": "S"},
                 {"AttributeName": "feishu_open_id", "AttributeType": "S"},
+                {"AttributeName": "platform_user_id", "AttributeType": "S"},
             ],
             KeySchema=[{"AttributeName": "kiro_user_id", "KeyType": "HASH"}],
             GlobalSecondaryIndexes=[
@@ -46,10 +48,18 @@ def store():
                         {"AttributeName": "feishu_open_id", "KeyType": "HASH"}
                     ],
                     "Projection": {"ProjectionType": "ALL"},
-                }
+                },
+                {
+                    "IndexName": PLATFORM_GSI,
+                    "KeySchema": [
+                        {"AttributeName": "platform_user_id", "KeyType": "HASH"}
+                    ],
+                    "Projection": {"ProjectionType": "ALL"},
+                },
             ],
         )
-        yield MappingStore(table_name=TABLE, gsi_name=GSI)
+        yield MappingStore(table_name=TABLE, gsi_name=GSI,
+                           platform_gsi_name=PLATFORM_GSI)
 
 
 def test_put_and_get_by_userid(store):
@@ -135,3 +145,38 @@ def test_cancel_status(store):
     store.update_fields("u1", status="cancelled")
     assert store.count_active("ou_x") == 0
     assert store.has_primary("ou_x") is False
+
+
+def test_postinit_backfills_platform_from_feishu_open_id():
+    """存量飞书记录（仅 feishu_open_id）→ __post_init__ 回填 platform 维度。"""
+    m = AccountMapping(kiro_user_id="u1", feishu_open_id="ou_x")
+    assert m.platform == "feishu"
+    assert m.platform_user_id == "ou_x"
+
+
+def test_feishu_record_keeps_open_id_and_platform_user_id_in_sync():
+    """飞书新写入路径：给 platform_user_id 时同步补 feishu_open_id。"""
+    m = AccountMapping(kiro_user_id="u1", platform="feishu", platform_user_id="ou_y")
+    assert m.feishu_open_id == "ou_y"
+
+
+def test_list_by_platform_wecom(store):
+    """企业微信账号走 platform_user_id-index 反查，feishu_open_id 留空（稀疏索引）。"""
+    store.put(AccountMapping(kiro_user_id="w1", platform="wecom",
+                             platform_user_id="ww_li", feishu_name="李四",
+                             kiro_username="lisi", account_role=PRIMARY))
+    found = store.list_by_platform("wecom", "ww_li")
+    assert [a.kiro_user_id for a in found] == ["w1"]
+    assert found[0].platform == "wecom"
+    assert found[0].feishu_open_id == ""  # 未写入，稀疏索引
+    assert store.count_active("ww_li", "wecom") == 1
+    assert store.has_primary("ww_li", "wecom") is True
+    # 不串到飞书命名空间
+    assert store.list_by_feishu("ww_li") == []
+
+
+def test_list_by_platform_feishu_uses_legacy_gsi(store):
+    """platform=feishu 时 list_by_platform 等价于 list_by_feishu（覆盖存量）。"""
+    store.put(AccountMapping(kiro_user_id="u1", feishu_open_id="ou_x",
+                             account_role=PRIMARY))
+    assert [a.kiro_user_id for a in store.list_by_platform("feishu", "ou_x")] == ["u1"]

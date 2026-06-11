@@ -91,21 +91,12 @@ def handle_card_action(data):
             toast.type = "info"
             toast.content = "该申请已被处理"
             return resp
+        # 重新取 req（已 rejected）走统一通知路径：更新各端卡片 + 通知申请人
+        rejected = svc.requests.get(request_id) or req
+        svc.notify_after_execution(rejected, reviewer_name)
+        # 当前点击端的卡片即时替换为终态（回调响应直接回传，免一次额外 API）
         final = cards.build_final_card(req.type, req.user_name, req.payload,
                                        reviewer_name, approved=False)
-        for mid in req.notify_message_ids:
-            try:
-                from app import feishu
-                feishu.update_card(mid, final)
-            except Exception:
-                pass
-        # 通知申请人
-        try:
-            from app import feishu
-            feishu.send_card(req.user_open_id,
-                             cards.build_user_result_card(req.type, req.payload, success=False))
-        except Exception:
-            pass
         toast.type = "success"
         toast.content = "已拒绝"
         card = CallBackCard(); card.type = "raw"; card.data = final

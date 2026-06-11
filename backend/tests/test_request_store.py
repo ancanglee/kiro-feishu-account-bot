@@ -42,6 +42,15 @@ def test_create_and_get(store):
     assert got.payload["username"] == "zhangsan"
 
 
+def test_channel_defaults_feishu_and_roundtrips(store):
+    """channel 默认 feishu；显式 wecom 可持久化往返。"""
+    r1 = _mk(store)
+    assert store.get(r1.request_id).channel == "feishu"  # 缺省兼容存量
+    r2 = store.create(Request(user_open_id="ww_li", type=APPLY,
+                              channel="wecom", payload={"username": "lisi"}))
+    assert store.get(r2.request_id).channel == "wecom"
+
+
 def test_transition_dedup(store):
     """核心：pending→approved 只能成功一次（防多管理员重复执行）。"""
     r = _mk(store)

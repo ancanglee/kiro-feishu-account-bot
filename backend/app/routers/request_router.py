@@ -9,8 +9,8 @@ import logging
 
 from fastapi import APIRouter, Depends, HTTPException
 
-from app import cards, feishu
 from app.auth import CurrentUser, current_user
+from app.channels import get_provider
 from app.config import settings
 from app.mapping_store import MappingStore
 from app.request_store import (
@@ -23,15 +23,15 @@ router = APIRouter(prefix="/api/requests", tags=["requests"])
 
 
 def _push_approval_cards(req: Request) -> list[str]:
-    """给所有管理员推审批卡片，返回 message_id 列表。飞书失败不阻断申请落库。"""
-    mids: list[str] = []
-    card = cards.build_approval_card(req.request_id, req.type, req.user_name, req.payload)
-    for admin in settings.admin_id_set():
+    """给来源平台的所有管理员推审批卡片，返回卡片句柄列表。推送失败不阻断申请落库。"""
+    provider = get_provider(getattr(req, "channel", None))
+    handles: list[str] = []
+    for admin in provider.admin_ids():
         try:
-            mids.append(feishu.send_card(admin, card))
+            handles.append(provider.push_approval(admin, req))
         except Exception:
             logger.exception("推送审批卡片失败 admin=%s", admin)
-    return mids
+    return handles
 
 
 @router.post("/apply")
@@ -40,8 +40,8 @@ def apply(body: ApplyIn, user: CurrentUser = Depends(current_user)):
     reqs = RequestStore()
 
     # 配额：active + pending < quota
-    active = store.count_active(user.open_id)
-    pending = sum(1 for r in reqs.list_by_user(user.open_id)
+    active = store.count_active(user.user_id, user.channel)
+    pending = sum(1 for r in reqs.list_by_user(user.user_id)
                   if r.status == PENDING and r.type == APPLY)
     if active + pending >= settings.default_account_quota:
         raise HTTPException(400, "已达账号配额上限，请先申请增加配额")
@@ -54,8 +54,8 @@ def apply(body: ApplyIn, user: CurrentUser = Depends(current_user)):
         raise HTTPException(400, f"邮箱 '{body.email}' 已被使用")
 
     req = reqs.create(Request(
-        user_open_id=user.open_id, user_name=user.name, type=APPLY,
-        payload=body.model_dump(),
+        user_open_id=user.user_id, user_name=user.name, type=APPLY,
+        channel=user.channel, payload=body.model_dump(),
     ))
     mids = _push_approval_cards(req)
     if mids:
@@ -68,14 +68,14 @@ def upgrade(body: UpgradeIn, user: CurrentUser = Depends(current_user)):
     store = MappingStore()
     reqs = RequestStore()
     acct = store.get(body.kiro_user_id)
-    if not acct or acct.feishu_open_id != user.open_id:
+    if not acct or acct.platform_user_id != user.user_id:
         raise HTTPException(404, "账号不存在或不属于你")
     if acct.status != "active":
         raise HTTPException(400, "仅 active 账号可升级")
 
     req = reqs.create(Request(
-        user_open_id=user.open_id, user_name=user.name, type=UPGRADE,
-        kiro_user_id=body.kiro_user_id,
+        user_open_id=user.user_id, user_name=user.name, type=UPGRADE,
+        channel=user.channel, kiro_user_id=body.kiro_user_id,
         payload={"username": acct.kiro_username, "target_tier": body.target_tier},
     ))
     mids = _push_approval_cards(req)
@@ -90,8 +90,8 @@ def quota_increase(body: QuotaIn, user: CurrentUser = Depends(current_user)):
         raise HTTPException(400, "请求配额需大于当前配额")
     reqs = RequestStore()
     req = reqs.create(Request(
-        user_open_id=user.open_id, user_name=user.name, type=QUOTA_INCREASE,
-        payload={"requested_quota": body.requested_quota},
+        user_open_id=user.user_id, user_name=user.name, type=QUOTA_INCREASE,
+        channel=user.channel, payload={"requested_quota": body.requested_quota},
     ))
     mids = _push_approval_cards(req)
     if mids:

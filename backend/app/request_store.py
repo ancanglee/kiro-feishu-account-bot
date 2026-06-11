@@ -10,8 +10,9 @@
 
 字段：
     request_id    (PK)   uuid
-    user_open_id         申请人飞书 open_id
-    user_name            申请人飞书姓名（快照）
+    user_open_id         申请人平台用户标识（飞书 open_id / 企业微信 userid）
+    user_name            申请人姓名（快照）
+    channel              来源平台：feishu / wecom
     type                 apply / upgrade / quota_increase
     status               pending / approved / executed / failed / rejected
     payload              申请详情（dict）
@@ -56,11 +57,12 @@ def _new_id() -> str:
 
 @dataclass
 class Request:
-    user_open_id: str
+    user_open_id: str   # 申请人在其来源平台的用户标识（飞书 open_id / 企业微信 userid）
     type: str
     payload: dict = field(default_factory=dict)
     request_id: str = field(default_factory=_new_id)
     user_name: str = ""
+    channel: str = "feishu"  # 来源平台：feishu / wecom（决定审批通知回哪个平台）
     status: str = PENDING
     result: dict = field(default_factory=dict)
     kiro_user_id: str = ""

@@ -12,7 +12,7 @@ from fastapi import FastAPI
 from fastapi.middleware.cors import CORSMiddleware
 
 from app.config import settings
-from app.routers import admin_router, auth_router, request_router
+from app.routers import admin_router, auth_router, request_router, wecom_callback
 
 logging.basicConfig(level=logging.INFO,
                     format="%(asctime)s [%(levelname)s] %(name)s: %(message)s")
@@ -31,6 +31,8 @@ app.add_middleware(
 app.include_router(auth_router.router)
 app.include_router(request_router.router)
 app.include_router(admin_router.router)
+# 企业微信回调（公网 HTTPS）。无条件 include，未配置时路由内返回 501。
+app.include_router(wecom_callback.router)
 
 
 @app.get("/api/health")

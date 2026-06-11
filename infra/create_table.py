@@ -6,7 +6,8 @@
 表结构（设计 06-data-layer.md）：
   kiro-account-mapping
     PK:  kiro_user_id (S)
-    GSI: feishu_open_id-index  HASH=feishu_open_id (S)
+    GSI: feishu_open_id-index    HASH=feishu_open_id (S)   —— 兼容存量 + 前端聚合
+    GSI: platform_user_id-index  HASH=platform_user_id (S) —— 多平台归属反查
   kiro-account-mapping-requests（申请/审批 + 审计日志，设计 04 A4）
     PK:  request_id (S)
     GSI: user_open_id-index  HASH=user_open_id (S)  —— 免 list_by_user 全表 scan
@@ -43,13 +44,14 @@ def _create(ddb, name: str, attrs: list, key_schema: list, gsis: list):
 def create_tables():
     ddb = boto3.client("dynamodb", region_name=settings.aws_region)
 
-    # 1) 映射表
+    # 1) 映射表（两个 GSI：feishu_open_id 兼容存量 + 前端；platform_user_id 多平台归属）
     _create(
         ddb,
         settings.mapping_table_name,
         attrs=[
             {"AttributeName": "kiro_user_id", "AttributeType": "S"},
             {"AttributeName": "feishu_open_id", "AttributeType": "S"},
+            {"AttributeName": "platform_user_id", "AttributeType": "S"},
         ],
         key_schema=[{"AttributeName": "kiro_user_id", "KeyType": "HASH"}],
         gsis=[
@@ -57,7 +59,12 @@ def create_tables():
                 "IndexName": settings.mapping_gsi_name,
                 "KeySchema": [{"AttributeName": "feishu_open_id", "KeyType": "HASH"}],
                 "Projection": {"ProjectionType": "ALL"},
-            }
+            },
+            {
+                "IndexName": settings.mapping_platform_gsi_name,
+                "KeySchema": [{"AttributeName": "platform_user_id", "KeyType": "HASH"}],
+                "Projection": {"ProjectionType": "ALL"},
+            },
         ],
     )
 

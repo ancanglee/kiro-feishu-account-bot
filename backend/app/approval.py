@@ -13,7 +13,8 @@ from __future__ import annotations
 
 import logging
 
-from app import cards, feishu, provisioner
+from app import provisioner
+from app.channels import get_provider
 from app.config import settings
 from app.mapping_store import MappingStore
 from app.request_store import (
@@ -76,11 +77,12 @@ class ApprovalService:
             tier=p["tier"], group_name=p.get("group", settings.kiro_group_name),
         )
         if result.success:
-            # 写映射：UserId 锚点 + 主/副自动判定
+            # 写映射：UserId 锚点 + 主/副自动判定，按来源平台归属
             self.resolver.record_new_account(
                 kiro_user_id=result.user_id,
-                feishu_open_id=req.user_open_id,
-                feishu_name=req.user_name,
+                platform=getattr(req, "channel", "feishu"),
+                platform_user_id=req.user_open_id,
+                display_name=req.user_name,
                 kiro_username=p["username"],
                 kiro_email=p["email"],
                 tier=p["tier"],
@@ -118,20 +120,22 @@ class ApprovalService:
     # ---- 通知（卡片更新 + 通知申请人）----
 
     def notify_after_execution(self, req: Request, reviewer_name: str) -> None:
-        """执行后更新审批卡片 + 通知申请人。失败不影响主流程。"""
+        """执行后更新审批卡片 + 通知申请人。按 req.channel 路由到对应平台 Provider。
+
+        失败不影响主流程（开通已落库，通知是尽力而为）。
+        """
         ok = req.status == EXECUTED
         detail = "" if ok else (req.result or {}).get("error", "执行失败")
+        provider = get_provider(getattr(req, "channel", None))
         try:
-            final = cards.build_final_card(req.type, req.user_name, req.payload,
-                                           reviewer_name, approved=ok, detail=detail)
-            for mid in req.notify_message_ids:
-                feishu.update_card(mid, final)
+            for handle in req.notify_message_ids:
+                provider.update_approval_card(
+                    handle, req, reviewer_name, approved=ok, detail=detail)
         except Exception:
             logger.exception("更新审批卡片失败: %s", req.request_id)
         try:
-            user_card = cards.build_user_result_card(
-                req.type, req.payload, success=ok,
+            provider.notify_applicant(
+                req.user_open_id, req, success=ok,
                 sign_in_url=settings.kiro_sign_in_url, reason=detail)
-            feishu.send_card(req.user_open_id, user_card)
         except Exception:
             logger.exception("通知申请人失败: %s", req.request_id)

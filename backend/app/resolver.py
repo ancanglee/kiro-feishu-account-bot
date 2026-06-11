@@ -84,21 +84,28 @@ class Resolver:
     def __init__(self, store: MappingStore | None = None):
         self.store = store or MappingStore()
 
-    def accounts_of(self, feishu_open_id: str) -> list[AccountMapping]:
+    def accounts_of(self, platform_user_id: str, platform: str = "feishu") -> list[AccountMapping]:
         """运行态主路径：一个人的所有账号，纯 DB 读。"""
-        return self.store.list_by_feishu(feishu_open_id)
+        return self.store.list_by_platform(platform, platform_user_id)
 
     def record_new_account(
-        self, kiro_user_id: str, feishu_open_id: str, feishu_name: str,
+        self, kiro_user_id: str, platform_user_id: str, display_name: str,
         kiro_username: str, kiro_email: str, tier: str, team: str,
-        approved_by: str = "",
+        platform: str = "feishu", approved_by: str = "",
     ) -> AccountMapping:
-        """新建账号开通成功后写映射。自动判定主/副：首个账号为主，其余为副。"""
-        role = SECONDARY if self.store.has_primary(feishu_open_id) else PRIMARY
+        """新建账号开通成功后写映射。自动判定主/副：首个账号为主，其余为副。
+
+        platform_user_id 是申请人在来源平台的标识；display_name 写入 feishu_name
+        字段（历史命名，语义已泛化为展示名）。飞书记录的 feishu_open_id 由
+        AccountMapping.__post_init__ 自动与 platform_user_id 同步。
+        """
+        role = SECONDARY if self.store.has_primary(platform_user_id, platform) else PRIMARY
         mapping = AccountMapping(
             kiro_user_id=kiro_user_id,
-            feishu_open_id=feishu_open_id,
-            feishu_name=feishu_name,
+            platform=platform,
+            platform_user_id=platform_user_id,
+            feishu_open_id=platform_user_id if platform == "feishu" else "",
+            feishu_name=display_name,
             team=team,
             kiro_username=kiro_username,
             kiro_email=kiro_email,
@@ -108,8 +115,8 @@ class Resolver:
             approved_by=approved_by,
         )
         self.store.put(mapping)
-        logger.info("记录新账号映射: %s (%s) -> %s [%s]",
-                    kiro_username, kiro_user_id, feishu_name, role)
+        logger.info("记录新账号映射: %s (%s) -> %s [%s/%s]",
+                    kiro_username, kiro_user_id, display_name, platform, role)
         return mapping
 
     def manual_link(
