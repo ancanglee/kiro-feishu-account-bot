@@ -1,0 +1,155 @@
+AWSTemplateFormatVersion: "2010-09-09"
+Description: >
+  Kiro 账号管理平台 — 轻量基础设施栈（部署到「你已有的 EC2」模式）。
+  只创建：IAM Role + InstanceProfile（绑到你的 EC2）、DynamoDB 两张表（Retain）。
+  不创建 EC2 / VPC / ALB —— 应用直接装到你现有 EC2，HTTPS 由你现有 ALB/网关终结。
+
+Parameters:
+  ProjectName:
+    Type: String
+    Default: kiro-account-bot
+    Description: 资源名前缀
+
+Resources:
+  # ----------------------------- IAM -----------------------------
+  AppRole:
+    Type: AWS::IAM::Role
+    Properties:
+      RoleName: !Sub "${ProjectName}-app-role"
+      AssumeRolePolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Effect: Allow
+            Principal: { Service: ec2.amazonaws.com }
+            Action: sts:AssumeRole
+      ManagedPolicyArns:
+        - arn:aws:iam::aws:policy/AmazonSSMManagedInstanceCore  # 便于 SSM 排错（可选）
+      Policies:
+        - PolicyName: kiro-business
+          PolicyDocument:
+            Version: "2012-10-17"
+            Statement:
+              - Sid: IdentityStore
+                Effect: Allow
+                Action:
+                  - identitystore:CreateUser
+                  - identitystore:DescribeUser
+                  - identitystore:GetUserId
+                  - identitystore:ListUsers
+                  - identitystore:DeleteUser
+                  - identitystore:CreateGroupMembership
+                  - identitystore:GetGroupId
+                  - identitystore:ListGroups
+                  - identitystore:ListGroupMembershipsForMember
+                Resource: "*"
+              - Sid: SsoAdminReadInstance
+                Effect: Allow
+                Action: [sso:ListInstances]
+                Resource: "*"
+              - Sid: KiroSubscription
+                Effect: Allow
+                Action:
+                  - q:CreateAssignment
+                  - q:UpdateAssignment
+                  - q:DeleteAssignment
+                  - user-subscriptions:ListUserSubscriptions
+                Resource: "*"
+              - Sid: KiroUsageAnalytics
+                Effect: Allow
+                Action:
+                  - athena:StartQueryExecution
+                  - athena:GetQueryExecution
+                  - athena:GetQueryResults
+                  - athena:StopQueryExecution
+                  - glue:GetTable
+                  - glue:GetTables
+                  - glue:GetDatabase
+                  - glue:GetPartitions
+                Resource: "*"
+              - Sid: KiroUsageAnalyticsS3
+                Effect: Allow
+                Action: [s3:GetObject, s3:ListBucket, s3:GetBucketLocation, s3:PutObject]
+                Resource:
+                  - arn:aws:s3:::kiro-user-activity-*
+                  - arn:aws:s3:::kiro-user-activity-*/*
+                  - arn:aws:s3:::kiro-user-report-dashboard-athena-results-*
+                  - arn:aws:s3:::kiro-user-report-dashboard-athena-results-*/*
+        - PolicyName: kiro-dynamodb
+          PolicyDocument:
+            Version: "2012-10-17"
+            Statement:
+              - Effect: Allow
+                Action:
+                  - dynamodb:GetItem
+                  - dynamodb:PutItem
+                  - dynamodb:UpdateItem
+                  - dynamodb:DeleteItem
+                  - dynamodb:Query
+                  - dynamodb:Scan
+                  - dynamodb:BatchGetItem
+                  - dynamodb:BatchWriteItem
+                Resource:
+                  - !GetAtt MappingTable.Arn
+                  - !Sub "${MappingTable.Arn}/index/*"
+                  - !GetAtt RequestsTable.Arn
+                  - !Sub "${RequestsTable.Arn}/index/*"
+
+  InstanceProfile:
+    Type: AWS::IAM::InstanceProfile
+    Properties:
+      InstanceProfileName: !Sub "${ProjectName}-app-profile"
+      Roles: [!Ref AppRole]
+
+  # ----------------------------- DynamoDB（Retain 保数据）-----------------------------
+  MappingTable:
+    Type: AWS::DynamoDB::Table
+    DeletionPolicy: Retain
+    UpdateReplacePolicy: Retain
+    Properties:
+      TableName: kiro-account-mapping
+      BillingMode: PAY_PER_REQUEST
+      AttributeDefinitions:
+        - { AttributeName: kiro_user_id, AttributeType: S }
+        - { AttributeName: feishu_open_id, AttributeType: S }
+        - { AttributeName: platform_user_id, AttributeType: S }
+      KeySchema:
+        - { AttributeName: kiro_user_id, KeyType: HASH }
+      GlobalSecondaryIndexes:
+        - IndexName: feishu_open_id-index
+          KeySchema: [{ AttributeName: feishu_open_id, KeyType: HASH }]
+          Projection: { ProjectionType: ALL }
+        - IndexName: platform_user_id-index
+          KeySchema: [{ AttributeName: platform_user_id, KeyType: HASH }]
+          Projection: { ProjectionType: ALL }
+
+  RequestsTable:
+    Type: AWS::DynamoDB::Table
+    DeletionPolicy: Retain
+    UpdateReplacePolicy: Retain
+    Properties:
+      TableName: kiro-account-mapping-requests
+      BillingMode: PAY_PER_REQUEST
+      AttributeDefinitions:
+        - { AttributeName: request_id, AttributeType: S }
+        - { AttributeName: user_open_id, AttributeType: S }
+      KeySchema:
+        - { AttributeName: request_id, KeyType: HASH }
+      GlobalSecondaryIndexes:
+        - IndexName: user_open_id-index
+          KeySchema: [{ AttributeName: user_open_id, KeyType: HASH }]
+          Projection: { ProjectionType: ALL }
+
+Outputs:
+  RoleName:
+    Description: 应用 IAM Role 名（已含 InstanceProfile，可绑到你的 EC2）
+    Value: !Ref AppRole
+  InstanceProfileName:
+    Description: InstanceProfile 名（绑到 EC2 用这个）
+    Value: !Ref InstanceProfile
+  InstanceProfileArn:
+    Description: InstanceProfile ARN
+    Value: !GetAtt InstanceProfile.Arn
+  MappingTableName:
+    Value: !Ref MappingTable
+  RequestsTableName:
+    Value: !Ref RequestsTable

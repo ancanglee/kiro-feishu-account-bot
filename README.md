@@ -69,13 +69,21 @@ python -m pytest tests/ -q
 
 ## 部署
 
-- **EC2 一键部署（推荐）**：CloudFormation 一栈拉起 VPC/ALB(HTTPS)/EC2/IAM/DynamoDB，
-  支持一键清理与回滚，能自动探测的全自动。见 [docs/EC2-DEPLOY.md](docs/EC2-DEPLOY.md)：
+- **部署到你已有的 EC2（推荐）**：CloudFormation 建 IAM Role + DynamoDB 表 + ALB(HTTPS)，
+  应用用脚本装到你现有 EC2。**每步标了在【本机】还是【EC2】跑**，详尽手把手见
+  [docs/EC2-DEPLOY.md](docs/EC2-DEPLOY.md)：
   ```bash
-  cd deploy && cp deploy.config.example deploy.config   # 填域名+IM凭证
-  vim deploy.config && ./deploy.sh                       # 一键部署
-  ./teardown.sh                                          # 一键清理（数据 Retain）
+  # Step 1【本机】建 IAM+表 + 绑 Role 到 EC2
+  cd deploy && AWS_REGION=us-west-2 ./provision-infra.sh i-xxxx
+  # Step 2【EC2】填配置 + 装应用（systemd 起 :8000）
+  cp deploy/deploy.config.example deploy/deploy.config   # 填 PUBLIC_BASE_URL + IM 凭证
+  sudo bash deploy/install-on-ec2.sh
+  # Step 3【本机】建 ALB(HTTPS) 绑 EC2:8000（按提示加 2 条 DNS CNAME）
+  AWS_REGION=us-west-2 ./setup-alb.sh i-xxxx 你的域名
+  # 清理【本机】（先 ALB 栈再 infra 栈，数据 Retain）：./teardown.sh --instance-id i-xxxx
   ```
-- **手动部署**：建表 `python infra/create_table.py` + 绑 IAM Role（`infra/iam-policy.json`）
+  > ⚠️ Step 1/3 在【本机】(需 AWS 凭证)，Step 2 在【EC2】。搞错机器会报
+  > `Unable to locate credentials`。区域统一 `us-west-2`。
+- **纯手动**：建表 `python infra/create_table.py` + 绑 IAM Role（`infra/iam-policy.json`）
   + 跑 uvicorn；端到端联调清单见 [docs/DEPLOY-AND-VERIFY.md](docs/DEPLOY-AND-VERIFY.md)
 </content>

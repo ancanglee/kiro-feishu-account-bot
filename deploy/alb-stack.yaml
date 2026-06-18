@@ -1,0 +1,107 @@
+AWSTemplateFormatVersion: "2010-09-09"
+Description: >
+  Kiro 账号管理平台 — ALB(HTTPS) 栈。
+  为「你已有的 EC2」前置一个 internet-facing ALB：443(HTTPS, ACM 证书) → EC2:8000，
+  80 自动跳转 443。并在你 EC2 的现有安全组上放行「来自 ALB 的 8000」。
+  证书 ARN 由 setup-alb.sh 预先在 ACM 申请并 DNS 校验通过后传入（DNS 在你的供应商）。
+
+Parameters:
+  ProjectName:
+    Type: String
+    Default: kiro-account-bot
+  VpcId:
+    Type: AWS::EC2::VPC::Id
+    Description: EC2 所在 VPC（setup-alb.sh 自动探测）
+  SubnetIds:
+    Type: List<AWS::EC2::Subnet::Id>
+    Description: ALB 用的 2 个公有子网（不同 AZ；setup-alb.sh 自动选）
+  InstanceId:
+    Type: AWS::EC2::Instance::Id
+    Description: 目标 EC2 实例 ID
+  InstanceSecurityGroupId:
+    Type: AWS::EC2::SecurityGroup::Id
+    Description: 目标 EC2 的现有安全组（将加一条 8000 入站放行）
+  CertificateArn:
+    Type: String
+    Description: 已 ISSUED 的 ACM 证书 ARN（setup-alb.sh 申请并校验后传入）
+  AppPort:
+    Type: Number
+    Default: 8000
+
+Resources:
+  AlbSg:
+    Type: AWS::EC2::SecurityGroup
+    Properties:
+      GroupDescription: !Sub "${ProjectName} ALB public 80/443"
+      VpcId: !Ref VpcId
+      SecurityGroupIngress:
+        - { IpProtocol: tcp, FromPort: 443, ToPort: 443, CidrIp: 0.0.0.0/0, Description: HTTPS public }
+        - { IpProtocol: tcp, FromPort: 80, ToPort: 80, CidrIp: 0.0.0.0/0, Description: HTTP redirect }
+      Tags: [{ Key: Name, Value: !Sub "${ProjectName}-alb-sg" }]
+
+  # 在你 EC2 现有 SG 上放行「来自 ALB SG 的 8000」。删栈时该规则随之移除，不动 SG 本身。
+  InstanceIngressFromAlb:
+    Type: AWS::EC2::SecurityGroupIngress
+    Properties:
+      GroupId: !Ref InstanceSecurityGroupId
+      IpProtocol: tcp
+      FromPort: !Ref AppPort
+      ToPort: !Ref AppPort
+      SourceSecurityGroupId: !Ref AlbSg
+      Description: !Sub "${ProjectName} app port from ALB"
+
+  Alb:
+    Type: AWS::ElasticLoadBalancingV2::LoadBalancer
+    Properties:
+      Name: !Sub "${ProjectName}-alb"
+      Type: application
+      Scheme: internet-facing
+      Subnets: !Ref SubnetIds
+      SecurityGroups: [!Ref AlbSg]
+
+  TargetGroup:
+    Type: AWS::ElasticLoadBalancingV2::TargetGroup
+    Properties:
+      Name: !Sub "${ProjectName}-tg"
+      VpcId: !Ref VpcId
+      Port: !Ref AppPort
+      Protocol: HTTP
+      TargetType: instance
+      HealthCheckPath: /api/health
+      HealthCheckProtocol: HTTP
+      HealthCheckIntervalSeconds: 30
+      HealthyThresholdCount: 2
+      UnhealthyThresholdCount: 5
+      Matcher: { HttpCode: "200" }
+      Targets:
+        - Id: !Ref InstanceId
+          Port: !Ref AppPort
+
+  HttpsListener:
+    Type: AWS::ElasticLoadBalancingV2::Listener
+    Properties:
+      LoadBalancerArn: !Ref Alb
+      Port: 443
+      Protocol: HTTPS
+      SslPolicy: ELBSecurityPolicy-TLS13-1-2-2021-06
+      Certificates: [{ CertificateArn: !Ref CertificateArn }]
+      DefaultActions:
+        - Type: forward
+          TargetGroupArn: !Ref TargetGroup
+
+  HttpRedirectListener:
+    Type: AWS::ElasticLoadBalancingV2::Listener
+    Properties:
+      LoadBalancerArn: !Ref Alb
+      Port: 80
+      Protocol: HTTP
+      DefaultActions:
+        - Type: redirect
+          RedirectConfig: { Protocol: HTTPS, Port: "443", StatusCode: HTTP_301 }
+
+Outputs:
+  AlbDnsName:
+    Description: ALB 域名 —— 把你的业务域名 CNAME 到这里
+    Value: !GetAtt Alb.DNSName
+  AlbZoneId:
+    Value: !GetAtt Alb.CanonicalHostedZoneID
