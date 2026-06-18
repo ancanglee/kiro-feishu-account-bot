@@ -13,7 +13,7 @@
 # 飞书/企业微信回调 URL 也基于它拼。这是【你已申请的域名】，不是 ALB 地址！
 #   ⚠️ 不用等 ALB —— ALB 由 setup-alb.sh（Step 3）创建，它会产出 ALB 的 AWS 域名并提示你
 #      到 DNS 后台把下面这个域名 CNAME 过去。此处只填你自己的域名即可。
-PUBLIC_BASE_URL="https://your-domain.example.com"
+PUBLIC_BASE_URL=""
 
 # ---- 渠道：飞书 / 企业微信【至少启用一个】，可只填一个，也可两个都填 ----
 
